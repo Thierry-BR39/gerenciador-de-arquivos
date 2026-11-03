@@ -112,9 +112,26 @@ Escolha **adicionar no início** ou **no final** do nome dos itens marcados; no 
 (`relatorio.pdf` → `relatorio_v2.pdf`) ou depois dela. A prévia mostra cada nome antigo → novo, e a operação só é liberada
 se nenhum nome ficar repetido, inválido ou colidir com um item existente.
 
+## Menu de contexto, propriedades e ZIP
+
+**Botão direito** (ou a tecla Menu / **Shift+F10**) abre o menu de contexto do item, no tema do aplicativo. Clicar com o botão
+direito num item fora da seleção seleciona só ele; dentro da seleção, o grupo é mantido. Setas, Enter e Esc funcionam no menu.
+
+| Menu | Ações |
+|---|---|
+| Item(ns) | Abrir · Abrir em nova aba (pastas) · Abrir com… (escolher o programa) · Recortar · Copiar · Colar (dentro da pasta clicada) · **Compactar em arquivo ZIP** · Copiar como caminho · Mostrar no Explorer · Renomear / Renomear em massa · Excluir · **Propriedades** |
+| Fundo da lista | Colar · Nova pasta · Atualizar · Abrir a pasta no Explorer · Copiar caminho da pasta · Propriedades |
+
+- **Compactar em ZIP:** um arquivo gera `nome.zip`; uma pasta gera `pasta.zip`; vários itens geram `<pasta atual>.zip`. Nomes repetidos
+  viram `nome (2).zip`. Nomes com acento, japonês ou emoji funcionam (ficam em UTF-8 no ZIP), pastas vazias são mantidas, mostra o progresso por bytes, pode ser cancelado e nunca deixa um zip pela metade. Arquivos em uso são pulados e listados no final.
+- **Propriedades (Alt+Enter):** tipo, local, tamanho (pastas somam o conteúdo), quantidade de arquivos e pastas, datas de criação,
+  modificação e acesso, e os atributos *Somente leitura* e *Oculto*, que podem ser alterados. Com vários itens mostra os totais.
+- **Abrir vários:** com 2 ou mais itens marcados, **Enter** abre todos (arquivos no programa padrão, pastas em abas novas). Acima de 8
+  arquivos o aplicativo pede confirmação.
+
 ## Abas (por painel, sem limite)
 
-Ctrl+T nova aba · Ctrl+W fecha · Ctrl+Tab / Ctrl+Shift+Tab alterna · Ctrl+Enter abre a pasta atual em nova aba ·
+Ctrl+T nova aba · Ctrl+W fecha · **Ctrl+Shift+T reabre a última aba fechada** (até 20, na posição e no painel de origem) · Ctrl+Tab / Ctrl+Shift+Tab alterna · Ctrl+Enter abre a pasta atual em nova aba ·
 botões `+` e `×` nas abas. As abas e a ordenação são lembradas ao reabrir o aplicativo.
 
 ## Busca

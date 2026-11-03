@@ -210,6 +210,12 @@ function saveSession() {
   storeJson('fm.session', { panels: panels.map((p) => (p.inited ? p.snapshot() : null)) });
 }
 
+// abas fechadas recentemente (Ctrl+Shift+T): { panel, at, tab }; só em memória
+const closedTabs = [];
+const CLOSED_TABS_MAX = 20;
+// acima disto, abrir vários arquivos de uma vez pede confirmação
+const OPEN_MANY_CONFIRM = 8;
+
 // ---------- diálogos ----------
 
 const overlay = document.getElementById('overlay');
@@ -411,8 +417,10 @@ async function withProgress(title, runner) {
     const byBytes = s.totalBytes > 0;
     const total = byBytes ? s.totalBytes : s.totalFiles;
     const doneN = byBytes ? s.bytes : s.files;
-    bar.value = total ? Math.min(1, doneN / total) : 0;
-    const parts = [`${Math.round(bar.value * 100)}%`, `${s.files} de ${s.totalFiles} item(ns)`];
+    const fraction = total ? Math.min(1, doneN / total) : null;
+    if (fraction === null) bar.removeAttribute('value'); // sem total conhecido (ex.: compactando): barra indeterminada
+    else bar.value = fraction;
+    const parts = fraction === null ? [] : [`${Math.round(fraction * 100)}%`, `${s.files} de ${s.totalFiles} item(ns)`];
     if (byBytes) {
       parts.push(`${formatSize(s.bytes)} de ${formatSize(s.totalBytes)}`);
       const secs = (Date.now() - started) / 1000;
@@ -576,15 +584,25 @@ class Panel {
         };
       }
     });
+    // Botão direito (como no Explorer): num item fora da seleção seleciona só ele; dentro da seleção mantém o grupo
     this.listEl.addEventListener('contextmenu', (e) => {
-      const row = e.target.closest('.row');
-      if (row) {
-        setActive(this);
-        this.cursor = Number(row.dataset.idx);
-        this.toggleSelect(this.cursor, false);
-        this.render();
-      }
       e.preventDefault();
+      setActive(this);
+      const row = e.target.closest('.row');
+      const entry = row ? this.entries[Number(row.dataset.idx)] : null;
+      if (entry) {
+        if (!this.selected.has(entry.name)) this.selected = new Set([entry.name]);
+        this.cursor = Number(row.dataset.idx);
+        this.range = null;
+        this.render();
+        showContextMenu(e.clientX, e.clientY, buildContextMenu(this, true));
+      } else {
+        if (this.selected.size) {
+          this.selected.clear();
+          this.render();
+        }
+        showContextMenu(e.clientX, e.clientY, buildContextMenu(this, false));
+      }
     });
   }
 
@@ -811,6 +829,8 @@ class Panel {
   async closeTab(i) {
     if (this.tabs.length === 1) return;
     this.saveTab();
+    closedTabs.push({ panel: this.index, at: i, tab: { ...this.tabs[i] } });
+    if (closedTabs.length > CLOSED_TABS_MAX) closedTabs.shift();
     this.tabs.splice(i, 1);
     if (i < this.tabIdx) {
       this.tabIdx--;
@@ -818,6 +838,14 @@ class Panel {
     } else if (i === this.tabIdx) {
       await this.loadTab(Math.min(i, this.tabs.length - 1));
     } else this.renderTabs();
+  }
+
+  // reabre uma aba fechada na posição em que estava, com o histórico e a ordenação que tinha
+  async reopenTab(entry) {
+    this.saveTab();
+    const at = Math.min(entry.at, this.tabs.length);
+    this.tabs.splice(at, 0, { ...entry.tab, history: entry.tab.history || [], forward: entry.tab.forward || [], focusMem: entry.tab.focusMem || new Map() });
+    await this.loadTab(at);
   }
 
   cycleTab(delta) {
@@ -994,7 +1022,9 @@ class Panel {
     if (active === this) updateViewPicker();
   }
 
+  // Enter: abre o item em foco; com 2+ itens marcados abre todos (arquivos no programa padrão, pastas em abas novas)
   async enter() {
+    if (this.selected.size > 1) return this.openMany(this.targets());
     const e = this.current();
     if (!e) return;
     if (e.isDir) await this.go(joinPath(this.path, e.name));
@@ -1002,6 +1032,28 @@ class Panel {
       const r = await fm.open(joinPath(this.path, e.name));
       if (!r.ok) flash(`Não foi possível abrir: ${r.error}`, true);
     }
+  }
+
+  openTargets() {
+    return this.selected.size > 1 ? this.openMany(this.targets()) : this.enter();
+  }
+
+  async openMany(items) {
+    const base = this.path; // newTab muda this.path: os caminhos precisam partir da pasta original
+    const files = items.filter((i) => !i.isDir);
+    const dirs = items.filter((i) => i.isDir);
+    if (files.length > OPEN_MANY_CONFIRM) {
+      const ok = await confirmDialog('Abrir vários arquivos', `Abrir ${files.length} arquivos de uma só vez?`, files.map((f) => f.name), 'Abrir');
+      if (!ok) return;
+    }
+    const failed = [];
+    for (const f of files) {
+      const r = await fm.open(joinPath(base, f.name));
+      if (!r.ok) failed.push(`${f.name}: ${r.error}`);
+    }
+    for (const d of dirs) await this.newTab(joinPath(base, d.name));
+    if (failed.length) await infoDialog('Alguns arquivos não abriram', 'Não foi possível abrir:', failed);
+    else flash(`${files.length ? files.length + ' arquivo(s) aberto(s)' : ''}${files.length && dirs.length ? ' e ' : ''}${dirs.length ? dirs.length + ' pasta(s) em abas novas' : ''}.`);
   }
 
   async up() {
@@ -1701,6 +1753,10 @@ async function showHelp() {
     ['Ctrl+H', 'Mostrar/ocultar arquivos ocultos'],
     ['Ctrl+U', 'Trocar painéis'],
     ['Ctrl+T / Ctrl+W', 'Nova aba / fechar aba (sem limite de abas)'],
+    ['Ctrl+Shift+T', 'Reabre a última aba fechada (até 20), no painel e na posição de origem'],
+    ['Botão direito / tecla Menu / Shift+F10', 'Menu de contexto: abrir, abrir com, recortar, copiar, colar, compactar em ZIP, copiar caminho, renomear, excluir, propriedades'],
+    ['Alt+Enter', 'Propriedades (tipo, tamanho, datas e atributos)'],
+    ['Enter com vários itens marcados', 'Abre todos (arquivos no programa padrão, pastas em abas novas)'],
     ['Ctrl+Enter / clique do meio', 'Abrir a pasta sob o cursor em nova aba'],
     ['Duplo clique', 'Abrir pasta ou arquivo (botão "Clique único" na barra: pastas abrem com 1 clique)'],
     ['Arrastar do Explorer', 'Soltar no painel copia (Shift = move); soltar sobre uma pasta copia para dentro dela'],
@@ -1789,7 +1845,7 @@ document.querySelectorAll('[data-act]').forEach((b) =>
 // ---------- teclado ----------
 
 document.addEventListener('keydown', (e) => {
-  if (modalOpen || document.activeElement === active.pathEl || document.activeElement === active.filterEl) return;
+  if (modalOpen || ctxMenu || document.activeElement === active.pathEl || document.activeElement === active.filterEl) return;
   const p = active;
   const k = e.key;
   let handled = true;
@@ -1804,6 +1860,7 @@ document.addEventListener('keydown', (e) => {
   else if (e.ctrlKey && k.toLowerCase() === 'c') run(() => opClipboard(false));
   else if (e.ctrlKey && k.toLowerCase() === 'x') run(() => opClipboard(true));
   else if (e.ctrlKey && k.toLowerCase() === 'v') run(opPaste);
+  else if (e.altKey && k === 'Enter') run(() => opPropertiesFor(p));
   else if (e.altKey && k === 'ArrowLeft') run(() => p.back());
   else if (e.altKey && k === 'ArrowRight') run(() => p.goForward());
   else if (e.ctrlKey && e.altKey && /^Digit[1-9]$/.test(e.code)) {
@@ -1817,6 +1874,7 @@ document.addEventListener('keydown', (e) => {
       target.pathEl.select();
     }
   } else if (e.altKey && k.toLowerCase() === 'o') run(actions.mirror);
+  else if (e.ctrlKey && e.shiftKey && !e.altKey && k.toLowerCase() === 't') run(reopenClosedTab);
   else if (e.ctrlKey && k.toLowerCase() === 't') run(() => p.newTab());
   else if (e.ctrlKey && k === 'Enter') {
     const c = p.current();
@@ -1844,7 +1902,8 @@ document.addEventListener('keydown', (e) => {
     p.range = null;
     p.entries.forEach((en) => (p.selected.has(en.name) ? p.selected.delete(en.name) : p.selected.add(en.name)));
     p.render();
-  } else if (e.shiftKey && k === 'F6') run(actions.rename);
+  } else if (e.shiftKey && k === 'F10') openContextMenuAtCursor(p);
+  else if (e.shiftKey && k === 'F6') run(actions.rename);
   else if (e.shiftKey && k === 'Delete') run(() => opDelete(true));
   else if (e.ctrlKey || e.altKey || e.metaKey) handled = false;
   else {
@@ -1854,6 +1913,9 @@ document.addEventListener('keydown', (e) => {
         break;
       case 'Escape':
         if (p.filter) p.clearFilter();
+        break;
+      case 'ContextMenu':
+        openContextMenuAtCursor(p);
         break;
       case 'ArrowDown':
         p.moveCursor(p.cols(), false, e.shiftKey);
@@ -1963,8 +2025,8 @@ async function uniqueCopyName(dir, name, isDir) {
   }
 }
 
-async function opPaste() {
-  const dest = active;
+async function opPaste(destPath = active.path) {
+  const dest = { path: destPath }; // pasta do painel ativo, ou a pasta clicada no menu de contexto
   if (blockedInPC(dest)) return;
   if (clipPending) await clipPending;
   const sys = await fm.clipRead();
@@ -2003,6 +2065,333 @@ async function opPaste() {
   }
   if (missing || skipped) flash(`${missing ? missing + ' item(ns) não existe(m) mais. ' : ''}${skipped ? skipped + ' já estava(m) nesta pasta.' : ''}`, true);
 }
+
+// ---------- reabrir aba fechada (Ctrl+Shift+T) ----------
+
+async function reopenClosedTab() {
+  const entry = closedTabs.pop();
+  if (!entry) return flash('Nenhuma aba fechada para reabrir.', true);
+  // volta ao painel de origem se ele ainda estiver visível (o layout pode ter mudado desde então)
+  const panel = visiblePanels().find((p) => p.index === entry.panel) || active;
+  setActive(panel);
+  await panel.reopenTab(entry);
+  flash(`Aba reaberta: ${panel.tabTitle(panel.path)}`);
+}
+
+// ---------- compactar, copiar caminho, propriedades ----------
+
+async function opZip(panel = active) {
+  const items = panel.targets();
+  if (!items.length || blockedInPC(panel)) return;
+  const names = items.map((i) => i.name);
+  const res = await withProgress('Compactando…', (id) => fm.zip(panel.path, names, id));
+  if (res.ok) {
+    await panel.reload(res.name);
+    panel.selected = new Set([res.name]); // como no Explorer, o zip novo fica selecionado
+    panel.render();
+    flash(`Criado ${res.name}`);
+    if (res.skipped?.length) {
+      await infoDialog('Alguns arquivos não foram incluídos', `${res.skipped.length} arquivo(s) não puderam ser lidos (em uso ou sem permissão):`, res.skipped);
+    }
+  } else if (res.cancelled) {
+    await panel.reload();
+    flash('Compactação cancelada.', true);
+  } else {
+    await panel.reload();
+    await infoDialog('Não foi possível compactar', res.error || 'Erro desconhecido.');
+  }
+}
+
+async function copyPaths(paths) {
+  await fm.clipText(paths.map((p) => `"${p}"`).join('\r\n')); // entre aspas, como "Copiar como caminho" do Windows
+  flash(paths.length === 1 ? 'Caminho copiado.' : `${paths.length} caminhos copiados.`);
+}
+
+const fmtDateLong = (ms) => (ms ? new Date(ms).toLocaleString('pt-BR', { dateStyle: 'long', timeStyle: 'medium' }) : '—');
+
+function typeLabel(it) {
+  if (it.isDir) return 'Pasta de arquivos';
+  const ext = splitExt(it.name, false)[1];
+  return ext ? `Arquivo ${ext.toUpperCase()}` : 'Arquivo';
+}
+
+// Propriedades no estilo do Windows: tipo, local, tamanho, conteúdo, datas e atributos (um item só).
+async function opProperties(paths) {
+  if (!paths.length) return;
+  const id = ++jobSeq;
+  const many = paths.length > 1;
+  const rows = {};
+  let loaded = false;
+  let original = null;
+  let roBox;
+  let hidBox;
+
+  const dlg = showDialog({
+    title: many ? `Propriedades — ${paths.length} itens` : 'Propriedades',
+    build(body) {
+      const grid = document.createElement('div');
+      grid.className = 'props-grid';
+      const add = (key, label, text) => {
+        const k = document.createElement('div');
+        k.className = 'k';
+        k.textContent = label;
+        const v = document.createElement('div');
+        v.className = 'v';
+        v.textContent = text;
+        grid.append(k, v);
+        rows[key] = { k, v };
+      };
+      add('name', 'Nome', many ? `${paths.length} itens selecionados` : baseName(paths[0]));
+      add('type', 'Tipo', '…');
+      add('where', 'Local', '…');
+      add('size', 'Tamanho', 'Calculando…');
+      add('contains', 'Contém', 'Calculando…');
+      add('created', 'Criado em', '…');
+      add('modified', 'Modificado em', '…');
+      add('accessed', 'Acessado em', '…');
+
+      const attrK = document.createElement('div');
+      attrK.className = 'k';
+      attrK.textContent = 'Atributos';
+      const attrV = document.createElement('div');
+      attrV.className = 'v';
+      const mkBox = (label) => {
+        const l = document.createElement('label');
+        const b = document.createElement('input');
+        b.type = 'checkbox';
+        b.disabled = true; // habilita quando os atributos atuais forem lidos
+        l.append(b, ' ' + label);
+        attrV.appendChild(l);
+        return b;
+      };
+      roBox = mkBox('Somente leitura');
+      hidBox = mkBox('Oculto');
+      grid.append(attrK, attrV);
+      rows.attrs = { k: attrK, v: attrV };
+      body.appendChild(grid);
+      return { getValue: () => ({ readonly: roBox.checked, hidden: hidBox.checked }) };
+    },
+    buttons: many
+      ? [{ label: 'Fechar', value: null, kind: 'primary' }]
+      : [
+          { label: 'Cancelar', value: null },
+          { label: 'OK', value: true, kind: 'primary' },
+        ],
+  });
+
+  fm.props(paths, id).then((res) => {
+    if (!res.ok || !modalOpen) return; // cancelado ou diálogo já fechado
+    loaded = true;
+    const { items, total } = res;
+    const first = items[0];
+    const types = new Set(items.map((i) => (i.error ? '?' : typeLabel(i))));
+    rows.type.v.textContent = many ? (types.size === 1 ? [...types][0] : 'Vários tipos') : first.error ? '—' : typeLabel(first);
+    rows.where.v.textContent = displayPath(parentPath(paths[0]));
+    rows.size.v.textContent = `${formatSize(total.bytes)} (${total.bytes.toLocaleString('pt-BR')} bytes)`;
+    const hasDir = items.some((i) => i.isDir);
+    rows.contains.v.textContent = `${total.files} arquivo(s), ${total.dirs} pasta(s)`;
+    if (!hasDir) rows.contains.k.hidden = rows.contains.v.hidden = true;
+    if (many) {
+      for (const k of ['created', 'modified', 'accessed', 'attrs']) rows[k].k.hidden = rows[k].v.hidden = true;
+    } else if (first.error) {
+      rows.size.v.textContent = first.error;
+      for (const k of ['created', 'modified', 'accessed', 'attrs']) rows[k].k.hidden = rows[k].v.hidden = true;
+    } else {
+      rows.created.v.textContent = fmtDateLong(first.birthtime);
+      rows.modified.v.textContent = fmtDateLong(first.mtime);
+      rows.accessed.v.textContent = fmtDateLong(first.atime);
+      original = { readonly: !!first.readonly, hidden: !!first.hidden };
+      roBox.checked = original.readonly;
+      hidBox.checked = original.hidden;
+      roBox.disabled = hidBox.disabled = false;
+    }
+  });
+
+  const r = await dlg;
+  if (!loaded) fm.cancel(id); // fechou antes de terminar o cálculo
+  if (r && r.value && original) {
+    const now = r.extra;
+    if (now.readonly !== original.readonly || now.hidden !== original.hidden) {
+      const res = await fm.setAttrib(paths[0], now);
+      if (res.ok) {
+        flash('Atributos alterados.');
+        visiblePanels().forEach((p) => p.reload());
+      } else flash(`Não foi possível alterar os atributos: ${res.error}`, true);
+    }
+  }
+}
+
+function opPropertiesFor(panel) {
+  if (panel.path === PC) return;
+  const t = panel.targets();
+  return opProperties(t.length ? t.map((e) => joinPath(panel.path, e.name)) : [panel.path]);
+}
+
+// ---------- menu de contexto (botão direito, tecla Menu ou Shift+F10) ----------
+
+let ctxMenu = null; // { el, rows: [{ el, item }], hot }
+
+function closeContextMenu() {
+  if (!ctxMenu) return;
+  ctxMenu.el.remove();
+  ctxMenu = null;
+  active?.listEl.focus();
+}
+
+function setCtxHot(i) {
+  if (!ctxMenu) return;
+  ctxMenu.rows.forEach((r, n) => r.el.classList.toggle('hot', n === i));
+  ctxMenu.hot = i;
+}
+
+function moveCtxHot(delta) {
+  const rows = ctxMenu.rows;
+  if (!rows.length) return;
+  let i = ctxMenu.hot;
+  for (let step = 0; step < rows.length; step++) {
+    i = (i + delta + rows.length) % rows.length;
+    if (!rows[i].item.disabled) return setCtxHot(i);
+  }
+}
+
+function runCtxItem(item) {
+  closeContextMenu();
+  Promise.resolve(item.run()).catch((err) => flash(String(err), true));
+}
+
+// items: [{ label, key?, run, disabled? } | { separator: true }]
+function showContextMenu(x, y, items) {
+  closeContextMenu();
+  const el = document.createElement('div');
+  el.className = 'ctxmenu';
+  el.setAttribute('role', 'menu');
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+  const rows = [];
+  for (const item of items) {
+    if (item.separator) {
+      const s = document.createElement('div');
+      s.className = 'ctx-sep';
+      el.appendChild(s);
+      continue;
+    }
+    const row = document.createElement('div');
+    row.className = 'ctx-item' + (item.disabled ? ' disabled' : '');
+    row.setAttribute('role', 'menuitem');
+    const label = document.createElement('span');
+    label.textContent = item.label;
+    const key = document.createElement('span');
+    key.className = 'ctx-key';
+    key.textContent = item.key || '';
+    row.append(label, key);
+    const n = rows.length;
+    row.addEventListener('mouseenter', () => setCtxHot(n));
+    row.addEventListener('click', () => {
+      if (!item.disabled) runCtxItem(item);
+    });
+    rows.push({ el: row, item });
+    el.appendChild(row);
+  }
+  document.body.appendChild(el);
+  // mantém o menu dentro da janela
+  const r = el.getBoundingClientRect();
+  el.style.left = Math.max(4, Math.min(x, window.innerWidth - r.width - 4)) + 'px';
+  el.style.top = Math.max(4, Math.min(y, window.innerHeight - r.height - 4)) + 'px';
+  ctxMenu = { el, rows, hot: -1 };
+}
+
+// Itens do menu. onItem: botão direito sobre item(ns) (true) ou sobre o fundo da lista (false).
+function buildContextMenu(panel, onItem) {
+  const sep = { separator: true };
+  const inPC = panel.path === PC;
+
+  if (!onItem) {
+    if (inPC) return [{ label: 'Atualizar', key: 'Ctrl+R', run: () => panel.reload() }];
+    return [
+      { label: 'Colar', key: 'Ctrl+V', run: () => opPaste(panel.path) },
+      sep,
+      { label: 'Nova pasta', key: 'Ctrl+N', run: opMkdir },
+      { label: 'Atualizar', key: 'Ctrl+R', run: () => panel.reload() },
+      sep,
+      { label: 'Abrir esta pasta no Explorer', run: () => fm.open(panel.path) },
+      { label: 'Copiar caminho da pasta', run: () => copyPaths([panel.path]) },
+      sep,
+      { label: 'Propriedades', key: 'Alt+Enter', run: () => opProperties([panel.path]) },
+    ];
+  }
+
+  const targets = panel.targets();
+  const many = targets.length > 1;
+  const one = targets.length === 1 ? targets[0] : null;
+  const fullOf = (e) => joinPath(panel.path, e.name);
+  const paths = targets.map(fullOf);
+  const open = { label: 'Abrir', key: 'Enter', run: () => panel.openTargets() };
+  const newTab = one?.isDir ? [{ label: 'Abrir em nova aba', key: 'Ctrl+Enter', run: () => panel.newTab(fullOf(one)) }] : [];
+  if (inPC) return [open, ...newTab];
+
+  return [
+    open,
+    ...newTab,
+    ...(one && !one.isDir ? [{ label: 'Abrir com…', run: () => fm.openWith(fullOf(one)) }] : []),
+    sep,
+    { label: 'Recortar', key: 'Ctrl+X', run: () => opClipboard(true) },
+    { label: 'Copiar', key: 'Ctrl+C', run: () => opClipboard(false) },
+    ...(one?.isDir ? [{ label: 'Colar', key: 'Ctrl+V', run: () => opPaste(fullOf(one)) }] : []),
+    sep,
+    { label: many ? `Compactar ${targets.length} itens em arquivo ZIP` : 'Compactar em arquivo ZIP', run: () => opZip(panel) },
+    { label: 'Copiar como caminho', run: () => copyPaths(paths) },
+    ...(one ? [{ label: 'Mostrar no Explorer', run: () => fm.reveal(fullOf(one)) }] : []),
+    sep,
+    many ? { label: 'Renomear em massa…', key: 'Ctrl+M', run: opMassRename } : { label: 'Renomear', key: 'F2', run: opRename },
+    { label: 'Excluir', key: 'Del', run: () => opDelete(false) },
+    sep,
+    { label: 'Propriedades', key: 'Alt+Enter', run: () => opProperties(paths) },
+  ];
+}
+
+// Pelo teclado (tecla Menu / Shift+F10): abre o menu junto ao item em foco.
+function openContextMenuAtCursor(panel) {
+  const row = panel.listEl.children[panel.cursor];
+  const lr = panel.listEl.getBoundingClientRect();
+  const r = row ? row.getBoundingClientRect() : lr;
+  showContextMenu(r.left + 40, row ? r.bottom : lr.top + 8, buildContextMenu(panel, !!row));
+}
+
+document.addEventListener(
+  'mousedown',
+  (e) => {
+    if (ctxMenu && !ctxMenu.el.contains(e.target)) closeContextMenu();
+  },
+  true
+);
+window.addEventListener('blur', closeContextMenu);
+document.addEventListener('wheel', (e) => ctxMenu && !ctxMenu.el.contains(e.target) && closeContextMenu(), { capture: true, passive: true });
+
+document.addEventListener(
+  'keydown',
+  (e) => {
+    if (!ctxMenu) return;
+    const stop = () => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    if (e.key === 'Escape') {
+      stop();
+      closeContextMenu();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      stop();
+      moveCtxHot(e.key === 'ArrowDown' ? 1 : -1);
+    } else if (e.key === 'Home' || e.key === 'End') {
+      stop();
+      ctxMenu.hot = e.key === 'Home' ? -1 : 0;
+      moveCtxHot(e.key === 'Home' ? 1 : -1);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      stop();
+      const r = ctxMenu.rows[ctxMenu.hot];
+      if (r && !r.item.disabled) runCtxItem(r.item);
+    } else closeContextMenu(); // qualquer outra tecla fecha o menu e segue para o atalho normal
+  },
+  true
+);
 
 // ---------- seleção por área (retângulo) ----------
 // Começa num espaço vazio da lista. As linhas ocupam toda a largura, então basta a faixa vertical

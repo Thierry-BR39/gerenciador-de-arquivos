@@ -1,8 +1,8 @@
-const { app, BrowserWindow, Menu, ipcMain, shell, nativeImage } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, shell, nativeImage, clipboard } = require('electron');
 const fs = require('fs');
 const fsp = fs.promises;
 const { pipeline } = require('stream/promises');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const path = require('path');
 const os = require('os');
 
@@ -488,6 +488,232 @@ ipcMain.handle('fs:isDir', async (_e, p) => {
   } catch {
     return false;
   }
+});
+
+// ---------- compactar (ZIP), propriedades, "Abrir com" e texto na área de transferência ----------
+
+function uniqueName(dir, stem, ext) {
+  let out = path.join(dir, stem + ext);
+  for (let n = 2; fs.existsSync(out); n++) out = path.join(dir, `${stem} (${n})${ext}`);
+  return out;
+}
+
+// O ZIP é criado por um PowerShell com System.IO.Compression (.NET): nomes em UTF-8 (com o bit de
+// codificação do ZIP), zip64 automático e entradas com "/". Os nomes chegam por um arquivo JSON em UTF-8
+// (variável de ambiente), nunca na linha de comando: o tar.exe do Windows trava com nomes fora da página
+// de código ANSI (japonês, emoji, travessão…) porque converte os argumentos.
+// Saída do script, uma linha por arquivo incluído: "<bytes acumulados>\t<entrada>"; falhas por arquivo: "SKIP\t<caminho>\t<motivo>".
+const ZIP_SCRIPT = [
+  "$ErrorActionPreference='Stop'",
+  "$ProgressPreference='SilentlyContinue'",
+  '[Console]::OutputEncoding=[Text.Encoding]::UTF8',
+  'Add-Type -AssemblyName System.IO.Compression',
+  'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+  '$job=[IO.File]::ReadAllText($env:GDF_ZIP_JOB,[Text.Encoding]::UTF8)|ConvertFrom-Json',
+  '$script:done=[int64]0',
+  '$zip=[IO.Compression.ZipFile]::Open($job.tmp,[IO.Compression.ZipArchiveMode]::Create)',
+  'function Add-Entry([string]$full,[string]$entry){',
+  '  try{',
+  '    $item=Get-Item -LiteralPath $full -Force',
+  '    if($item.PSIsContainer){',
+  "      [void]$zip.CreateEntry($entry+'/')", // mantém pastas vazias
+  '      foreach($c in Get-ChildItem -LiteralPath $full -Force){',
+  '        if($c.PSIsContainer -and ($c.Attributes -band [IO.FileAttributes]::ReparsePoint)){continue}', // atalhos de pasta: evita ciclos
+  "        Add-Entry $c.FullName ($entry+'/'+$c.Name)",
+  '      }',
+  '    }else{',
+  '      [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$full,$entry,[IO.Compression.CompressionLevel]::Optimal)',
+  '      $script:done+=$item.Length',
+  '      [Console]::Out.WriteLine([string]$script:done+"`t"+$entry)',
+  '    }',
+  '  }catch{',
+  '    [Console]::Error.WriteLine("SKIP`t"+$full+"`t"+$_.Exception.Message)',
+  '  }',
+  '}',
+  'try{foreach($n in $job.names){Add-Entry (Join-Path $job.dir $n) $n}}finally{$zip.Dispose()}',
+].join('\n');
+
+// names: itens dentro de `dir` (somente nomes, sem separadores). Cancelável por fs:cancel.
+ipcMain.handle('fs:zip', (e, dir, names, jobId) =>
+  runJob(e, jobId, async (job) => {
+    if (!Array.isArray(names) || !names.length || names.some((n) => typeof n !== 'string' || !n || n !== path.basename(n))) {
+      return { ok: false, error: 'Itens inválidos.' };
+    }
+    // um arquivo: nome sem a extensão; uma pasta: o próprio nome; vários itens: nome da pasta onde estão
+    let stem = path.basename(dir) || 'Arquivos';
+    if (names.length === 1) {
+      const st = await fsp.stat(path.join(dir, names[0])).catch(() => null);
+      stem = st && !st.isDirectory() ? path.parse(names[0]).name : names[0];
+    }
+    const out = uniqueName(dir, stem, '.zip');
+    // grava num arquivo temporário e só renomeia ao terminar: um zip incompleto nunca aparece com o nome final
+    const tmp = path.join(dir, `.${path.basename(out, '.zip')}.compactando.zip`);
+    job.current = path.basename(out);
+    await prepareTotals(job, names.map((n) => path.join(dir, n))); // total de bytes, para a barra de progresso
+    const jobFile = path.join(os.tmpdir(), `gdf-zip-${process.pid}-${jobId}.json`);
+    await fsp.writeFile(jobFile, JSON.stringify({ dir, names, tmp }), 'utf8');
+    const encoded = Buffer.from(ZIP_SCRIPT, 'utf16le').toString('base64');
+
+    return new Promise((resolve) => {
+      const child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+        windowsHide: true,
+        env: { ...process.env, GDF_ZIP_JOB: jobFile },
+      });
+      let outBuf = '';
+      let errBuf = '';
+      const skipped = [];
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        outBuf += chunk;
+        let i;
+        while ((i = outBuf.indexOf('\n')) >= 0) {
+          const line = outBuf.slice(0, i).replace(/\r$/, '');
+          outBuf = outBuf.slice(i + 1);
+          const [bytes, entry] = line.split('\t');
+          if (entry === undefined || Number.isNaN(Number(bytes))) continue;
+          job.bytes = Number(bytes);
+          job.files++;
+          job.current = entry;
+          emit(job);
+        }
+      });
+      child.stderr.on('data', (chunk) => {
+        errBuf += chunk;
+        let i;
+        while ((i = errBuf.indexOf('\n')) >= 0) {
+          const line = errBuf.slice(0, i).replace(/\r$/, '');
+          errBuf = errBuf.slice(i + 1);
+          if (line.startsWith('SKIP\t')) skipped.push(line.slice(5).replace('\t', ': '));
+        }
+      });
+      const abort = () => child.kill();
+      job.ac.signal.addEventListener('abort', abort);
+      const finish = async (result) => {
+        job.ac.signal.removeEventListener('abort', abort);
+        await fsp.rm(jobFile, { force: true }).catch(() => {});
+        if (!result.ok) await fsp.rm(tmp, { force: true }).catch(() => {});
+        resolve(result);
+      };
+      child.on('error', (err) => finish({ ok: false, error: err.message }));
+      child.on('close', async (code) => {
+        if (job.ac.signal.aborted) return finish({ ok: false, cancelled: true, error: 'Operação cancelada.' });
+        if (code !== 0) return finish({ ok: false, error: (errBuf.trim() || `O compactador terminou com código ${code}.`).slice(0, 400) });
+        try {
+          await fsp.rename(tmp, out);
+          finish({ ok: true, name: path.basename(out), skipped });
+        } catch (err) {
+          finish({ ok: false, error: err.message });
+        }
+      });
+    });
+  })
+);
+
+// Atributos "somente leitura" e "oculto" (o comando attrib imprime as letras antes do caminho).
+function attribFlags(p) {
+  return new Promise((resolve) => {
+    execFile('attrib', [p], { windowsHide: true, encoding: 'utf8' }, (err, out) => {
+      const flags = err ? '' : String(out).slice(0, 20);
+      resolve({ readonly: /R/.test(flags), hidden: /H/.test(flags) });
+    });
+  });
+}
+
+async function walkSize(dir, job, acc) {
+  checkCancel(job);
+  let ents;
+  try {
+    ents = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return; // sem permissão: segue com o resto
+  }
+  job.current = dir;
+  emit(job);
+  for (const ent of ents) {
+    checkCancel(job);
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      if (ent.isSymbolicLink()) continue;
+      acc.dirs++;
+      await walkSize(full, job, acc);
+    } else {
+      try {
+        acc.bytes += (await fsp.stat(full)).size;
+        acc.files++;
+      } catch {
+        // arquivo sumiu ou está inacessível
+      }
+    }
+  }
+}
+
+// Propriedades de um ou mais itens: tipo, datas, tamanho total (recursivo) e, para um só item, atributos.
+ipcMain.handle('fs:props', (e, paths, jobId) =>
+  runJob(e, jobId, async (job) => {
+    const items = [];
+    const total = { files: 0, dirs: 0, bytes: 0 };
+    try {
+      for (const p of paths) {
+        checkCancel(job);
+        let st;
+        try {
+          st = await fsp.stat(p);
+        } catch (err) {
+          items.push({ path: p, name: path.basename(p) || p, error: err.message });
+          continue;
+        }
+        const item = {
+          path: p,
+          name: path.basename(p) || p,
+          isDir: st.isDirectory(),
+          birthtime: st.birthtimeMs,
+          mtime: st.mtimeMs,
+          atime: st.atimeMs,
+          files: 0,
+          dirs: 0,
+          bytes: 0,
+        };
+        if (item.isDir) await walkSize(p, job, item);
+        else {
+          item.files = 1;
+          item.bytes = st.size;
+        }
+        total.files += item.files;
+        total.dirs += item.dirs;
+        total.bytes += item.bytes;
+        items.push(item);
+      }
+    } catch (err) {
+      if (err.cancelled) return { ok: false, cancelled: true };
+      throw err;
+    }
+    if (items.length === 1 && !items[0].error) Object.assign(items[0], await attribFlags(items[0].path));
+    return { ok: true, items, total };
+  })
+);
+
+ipcMain.handle('fs:setAttrib', (_e, p, { hidden, readonly }) =>
+  new Promise((resolve) => {
+    execFile('attrib', [hidden ? '+H' : '-H', readonly ? '+R' : '-R', p], { windowsHide: true }, (err) =>
+      resolve({ ok: !err, error: err?.message })
+    );
+  })
+);
+
+// "Abrir com…": a caixa de diálogo do Windows para escolher o programa
+ipcMain.handle('fs:openWith', (_e, p) => {
+  try {
+    spawn('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', p], { detached: true, stdio: 'ignore' }).unref();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('clip:text', (_e, text) => {
+  clipboard.writeText(String(text));
+  return true;
 });
 
 ipcMain.handle('fs:open', async (_e, p) => {

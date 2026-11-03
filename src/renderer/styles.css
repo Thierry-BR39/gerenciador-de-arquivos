@@ -359,3 +359,28 @@ body.dragging-files.no-drop, body.dragging-files.no-drop * { cursor: not-allowed
 .colheads [data-sort="desc"]::after { content: ' ▼'; color: var(--accent); font-size: 10px; }
 .colheads [data-sort] { color: var(--c-white); }
 .colheads [data-sort=""] { color: inherit; }
+
+/* menu de contexto (botão direito) */
+.ctxmenu {
+  position: fixed;
+  z-index: 40;
+  min-width: 250px;
+  padding: 4px;
+  background: var(--c-gray);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+  user-select: none;
+}
+.ctx-item { display: flex; justify-content: space-between; gap: 24px; padding: 5px 10px; border-radius: 4px; cursor: default; white-space: nowrap; }
+.ctx-item.hot { background: color-mix(in srgb, var(--c-orange) 32%, var(--c-black)); }
+.ctx-item.disabled { opacity: 0.4; }
+.ctx-key { color: var(--muted); font-size: 12px; }
+.ctx-sep { height: 1px; margin: 4px 6px; background: var(--border); }
+
+/* janela de propriedades */
+.props-grid { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; min-width: 460px; max-width: 70vw; }
+.props-grid .k { color: var(--muted); }
+.props-grid .v { overflow-wrap: anywhere; }
+.props-grid [hidden] { display: none; }
+#dlg-body .props-grid label { display: inline-block; margin: 0 16px 0 0; }
