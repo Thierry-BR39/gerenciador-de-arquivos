@@ -5,6 +5,7 @@
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
+    "icon:resize": "electron scripts/resize-logo.js",
     "icon": "node scripts/make-icon.js",
     "package": "node scripts/package.js"
   },

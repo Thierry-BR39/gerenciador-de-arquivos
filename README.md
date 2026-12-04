@@ -1,3 +1,5 @@
+<p align="center"><img src="build/icon.png" alt="Logo do Gerenciador de Arquivos" width="128"></p>
+
 # Gerenciador de Arquivos
 
 Gerenciador de arquivos de dois painéis, inspirado no Double Commander (Electron + JavaScript).
